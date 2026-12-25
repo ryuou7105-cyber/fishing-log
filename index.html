@@ -511,7 +511,7 @@ function cloudSetLocalName(n){LS.set('flp-share-name',n)}
 function shareDefault(){const v=LS.get('flp-share-default','catch');return ['catch','place','off'].includes(v)?v:'catch'}
 function cloudConsented(){return !!cloudUser&&LS.get('flp-consent-'+cloudUser.uid)==='1'}
 function deletedIds(){try{return new Set(JSON.parse(LS.get('flp-deleted','[]')))}catch(e){return new Set()}}
-function setDeletedIds(set){LS.set('flp-deleted',JSON.stringify([...set].slice(-500)))}
+function setDeletedIds(set){LS.set('flp-deleted',JSON.stringify([...set].slice(-5000)))}
 function cloudWaitDb(){return new Promise(res=>{let n=0;const t=setInterval(()=>{let ok=false;try{ok=!!db}catch(e){}if(ok||++n>40){clearInterval(t);res(ok)}},250)})}
 function isCloudReady(){return !!(cloudUser&&cloudMember===true&&fbDb)}
 
@@ -684,6 +684,30 @@ function cloudPublicRecord(s){
   if(lvl==='place'){r.pointName=s.pointName||'';r.boat=s.boat||''}
   return JSON.parse(JSON.stringify(r));   // undefined を取り除く（Firebaseが受け付けないため）
 }
+/* 外から来た記録（仲間・バックアップ）の型をそろえる。数字の欄に文字やHTMLが入っていても画面で動かないようにする */
+function safeId(v){return /^[\w-]{1,80}$/.test(String(v??''))?String(v):''}
+function cleanRecord(r){
+  const obj=v=>v&&typeof v==='object'&&!Array.isArray(v)?v:{}, str=(v,n=200)=>v==null||typeof v==='object'?'':String(v).slice(0,n);
+  const nums=(o,ks)=>ks.forEach(k=>{if(k in o){const n=num(o[k]);o[k]=Number.isFinite(n)?n:null}});
+  const strs=(o,ks,n)=>ks.forEach(k=>{if(k in o)o[k]=str(o[k],n)});
+  const time=v=>/^\d{2}:\d{2}$/.test(v)?v:'';
+  const pics=a=>(Array.isArray(a)?a:[]).filter(p=>typeof p==='string'&&p.startsWith('data:image/')&&!/["'<>\s]/.test(p));
+  const c={...r,id:safeId(r.id)||uid(),date:/^\d{4}-\d{2}-\d{2}$/.test(r.date)?r.date:(normDate(r.date)||todayStr())};
+  strs(c,['method','pointName','boat','target','ownerName','owner']);strs(c,['memo'],20000);
+  c.startTime=time(c.startTime);c.endTime=time(c.endTime);
+  nums(c,['lat','lng','bites','lost','createdAt','updatedAt']);
+  c.weather={...obj(c.weather)};nums(c.weather,['tempC','pressureHpa','windMs','waterTempC','waveM']);strs(c.weather,['condition','windDir','clarity']);
+  c.tide={...obj(c.tide)};strs(c.tide,['type']);nums(c.tide,['moonAge']);
+  c.tackle={...obj(c.tackle)};strs(c.tackle,['rod','reel','lineType','lineDetail','rig']);
+  const su=obj(c.sun);c.sun=time(su.rise)&&time(su.set)?{rise:su.rise,set:su.set}:null;
+  c.photos=pics(c.photos);
+  c.catches=(Array.isArray(c.catches)?c.catches:Object.values(obj(c.catches))).filter(x=>x&&typeof x==='object').map(x=>{
+    const y={...x,id:safeId(x.id)||uid(),hitTime:time(x.hitTime),photos:pics(x.photos),released:!!x.released};
+    strs(y,['species','lure','lureColor']);nums(y,['sizeCm','weightG','count','depthM','lureWeight','lat','lng']);
+    const n=num(y.tp?.n);if(y.tp&&['up','down'].includes(y.tp.d)&&n>=0&&n<=10)y.tp={d:y.tp.d,n};else delete y.tp;
+    return y});
+  return c;
+}
 /* 受け取った仲間の記録から、念のため非公開項目を取り除く（旧版の記録対策） */
 function cloudCleanRemote(r){
   const c=JSON.parse(JSON.stringify(r));
@@ -692,9 +716,9 @@ function cloudCleanRemote(r){
   ['lat','lng','memo','pointId','updatedBy','recorderName','schemaVersion'].forEach(k=>delete c[k]);
   if(c.v!==2||c.share!=='place'){delete c.pointName;delete c.boat}   // 旧版の記録は場所を出さない
   if(c.tide){delete c.tide.port;delete c.tide.curve}
-  c.photos=[];c.owner=owner;c._r=1;
+  c.photos=[];c.owner=owner;
   c.catches=(Array.isArray(c.catches)?c.catches:[]).map(x=>{const y={...x};delete y.lat;delete y.lng;y.photos=[];return y});
-  return c;
+  return {...cleanRecord(c),_r:1};
 }
 async function cloudWriteSession(s){
   if(!isCloudReady())return;
@@ -725,10 +749,15 @@ async function cloudIngest(remote){       // クラウド → 端末（仲間の
   let changed=false;cloudMine.clear();
   const seen=new Set();
   for(const id of Object.keys(remote||{})){
-    const r=remote[id];if(!r||typeof r!=='object')continue;
+    const r=remote[id];if(!r||typeof r!=='object'||!safeId(id))continue;
+    r.id=id;
     const owner=r.owner||r.updatedBy||'';
     if(owner===me){
-      if(r.deleted)continue;
+      if(r.deleted){                          // 別の端末で消した・非公開にした記録は、この端末から公開し直さない（端末内には残す）
+        const s=sessions.find(x=>x.id===id);
+        if(s&&s.share&&s.share!=='off'&&(r.updatedAt||0)>=(s.updatedAt||0)){s.share='off';try{await idbPut('sessions',s);changed=true}catch(e){}}
+        continue;
+      }
       cloudMine.set(id,{at:r.updatedAt||0,v:r.v||1,share:r.share||''});
       // 機種変更などで端末に無い自分の記録は、公開分から復元する（写真・メモ・座標は戻りません）
       if(r.v===2&&!localIds.has(id)&&!del.has(id)&&r.date){
@@ -842,6 +871,7 @@ let currentTide=null;      // {curve:{start,vals}} 取得済み潮位
 let editingId=null;        // 編集中の釣行ID
 let editingCatchId=null;   // 編集中の釣果ID
 let tideManual=false;      // 潮回りを手で変えたか
+let dateAuto=true;         // 日付が自動（その場で記録中）か。手で過去の日付にしたら false
 let map, mapMarkers=[], pickMarker=null, mapPick=null, baseLayers={}, curLayer=null;
 
 const $=s=>document.querySelector(s);
@@ -875,25 +905,34 @@ function normTime(v){                       // "530"→"05:30"  "7"→"07:00"  "
     if(d.length<=2){h=+d;m=0}else if(d.length===3){h=+d[0];m=+d.slice(1)}else{h=+d.slice(0,2);m=+d.slice(2,4)}}
   return (h>23||m>59)?null:pad(h)+':'+pad(m);
 }
-function normDate(v){                       // "1114"→今年の11/14  "20261114"  "11/14"  "2026-11-14"
+function normDate(v,el){                       // "1114"→今年の11/14  "20261114"  "11/14"  "2026-11-14"
   v=String(v||'').trim();if(!v)return'';
-  let y,m,d;const p=v.split(/[-\/.年月日]/).filter(Boolean);
+  let y,m,d,noYear=false;const p=v.split(/[-\/.年月日]/).filter(Boolean);
   if(p.length===3){y=+p[0];m=+p[1];d=+p[2]}
-  else if(p.length===2){y=new Date().getFullYear();m=+p[0];d=+p[1]}
+  else if(p.length===2){noYear=true;m=+p[0];d=+p[1]}
   else{const g=v.replace(/\D/g,'');
     if(g.length===8){y=+g.slice(0,4);m=+g.slice(4,6);d=+g.slice(6)}
-    else if(g.length===4||g.length===3){y=new Date().getFullYear();m=+g.slice(0,g.length-2);d=+g.slice(-2)}
+    else if(g.length===4||g.length===3){noYear=true;m=+g.slice(0,g.length-2);d=+g.slice(-2)}
     else return null}
+  if(noYear)return guessYear(m,d,el);
   if(y<100)y+=2000;
   const t=new Date(y,m-1,d);
   return (t.getFullYear()!==y||t.getMonth()!==m-1||t.getDate()!==d||y<1990||y>2100)?null:ymd(t);
+}
+function guessYear(m,d,el){                  // 年を省いた日付の年を決める（1月に「1230」→ 去年の12/30）
+  const mk=y=>{const t=new Date(y,m-1,d);return t.getMonth()===m-1&&t.getDate()===d?ymd(t):null};
+  const y=new Date().getFullYear(),id=el?.id||'';
+  const from=id==='filterTo'?$('#filterFrom').value:'';
+  if(from){const fy=+from.slice(0,4);for(const c of [mk(fy),mk(fy+1)])if(c&&c>=from)return c;return null}   // 終了日は開始日より後
+  const limit=addDays(todayStr(),id.startsWith('filter')?0:31);   // 1か月先までは「これから行く日の潮を見る」用に今年とみなす
+  const a=mk(y);return a&&a<=limit?a:(mk(y-1)||a);
 }
 function bindBoxes(){
   // change をキャプチャ段階で受けて、他の処理より先に形式をそろえる
   document.addEventListener('change',e=>{
     const el=e.target;if(!el.classList)return;
     const f=el.classList.contains('timebox')?normTime:el.classList.contains('datebox')?normDate:null;if(!f)return;
-    const r=f(el.value);
+    const r=f(el.value,el);
     if(r===null){toast(el.classList.contains('timebox')?'時刻は 0530 のように数字4桁で入力してください':'日付は 1114 や 20261114 のように入力してください',3000);el.value=''}
     else el.value=r;
   },true);
@@ -902,7 +941,7 @@ function bindBoxes(){
     if(el.classList.contains('timebox')&&/^\d{4}$/.test(el.value)){const r=normTime(el.value);if(r)el.value=r}
     if(el.classList.contains('datebox')&&/^\d{8}$/.test(el.value)){const r=normDate(el.value);if(r)el.value=r}
   });
-  const shift=n=>{$('#fDate').value=n===0?todayStr():addDays($('#fDate').value||todayStr(),n);refreshMoon();renderCatchList();saveDraftSoon()};
+  const shift=n=>{$('#fDate').value=n===0?todayStr():addDays($('#fDate').value||todayStr(),n);dateAuto=n===0;refreshMoon();renderCatchList();saveDraftSoon()};
   $('#dPrev').onclick=()=>shift(-1);$('#dToday').onclick=()=>shift(0);$('#dNext').onclick=()=>shift(1);
 }
 
@@ -1117,6 +1156,7 @@ async function loadAll(){
   [sessions,points,presets,fishDict,remotes]=await Promise.all(['sessions','points','presets','fish','remote'].map(idbGetAll));
   const fix=s=>{s.catches=s.catches||[];s.photos=s.photos||[];s.weather=s.weather||{};s.tide=s.tide||{};s.tackle=s.tackle||{};
     s.catches.forEach(c=>{c.species=canonSpecies(c.species)})};   // 呼び名は表示・集計の時にそろえる（元データは書き換えない）
+  remotes=remotes.map(cleanRecord);          // 以前の版で受け取った記録も表示前に点検
   sessions.forEach(fix);remotes.forEach(fix);
 }
 function allPhotos(s){return [...(s.photos||[]),...(s.catches||[]).flatMap(c=>c.photos||[])]}
@@ -1152,6 +1192,24 @@ function showTab(name){
   window.scrollTo(0,0);
 }
 
+/* ---------------- その場で記録中かどうか（日をまたぐ夜釣りに対応） ---------------- */
+function hoursSinceStart(){
+  const d=$('#fDate').value,t=$('#fStart').value;if(!d||!t)return null;
+  return (Date.now()-new Date(d+'T'+t+':00').getTime())/3600000;
+}
+function isOvernight(){                    // 昨日から続いている釣行か（開始から18時間以内）
+  if(editingId||!dateAuto||$('#fDate').value!==addDays(todayStr(),-1))return false;
+  const h=hoursSinceStart();return h!=null&&h>0&&h<=18;
+}
+function isLive(){return !editingId&&($('#fDate').value===todayStr()||isOvernight())}
+function formEnd(){return $('#fEnd').value||(isOvernight()?nowTime():'')}
+function freshenForm(){                    // 前日に開いたままの空の画面なら、日付と開始時刻を今に直す
+  if(editingId||!dateAuto||$('#fDate').value===todayStr())return;
+  if(currentCatches.length||currentPhotos.length||+$('#fBites').value||+$('#fLost').value||$('#fMemo').value.trim()||$('#fPointName').value.trim())return;
+  const h=hoursSinceStart();if(h!=null&&h<=8)return;
+  $('#fDate').value=todayStr();$('#fStart').value=nowTime();refreshMoon();
+}
+
 /* ---------------- 記録タブ ---------------- */
 let catchPhoto=null;                       // 追加しようとしている釣果の写真
 const openGroups=new Set();                // 釣果一覧で開いているまとめ行
@@ -1181,7 +1239,7 @@ function bindRecord(){
       saveDraftSoon();
     }catch(e){toast(gpsErrText(e),4500)}
   };
-  $('#autoEnv').onclick=autoEnv;
+  $('#autoEnv').onclick=()=>autoEnv(true);
   $('#fPhotos').onchange=async e=>{
     const files=[...e.target.files];if(!files.length)return;
     toast('写真を処理中…',4000);
@@ -1212,14 +1270,14 @@ function bindRecord(){
       lineType:$('#fLineType').value,lineDetail:$('#fLineDetail').value.trim(),rig:$('#fRig').value.trim()});
     await loadAll();buildLists();toast('プリセットに保存しました');
   };
-  $('#fDate').onchange=()=>{refreshMoon();renderCatchList()};
+  $('#fDate').onchange=()=>{dateAuto=$('#fDate').value===todayStr();refreshMoon();renderCatchList()};
   $('#fPort').onchange=()=>{if($('#fPort').value)localStorage.setItem('flp-port',$('#fPort').value);refreshMoon();renderCatchList()};
   $('#fStart').onchange=$('#fEnd').onchange=()=>{refreshMoon();renderCatchList()};
   $('#fTide').onchange=()=>{tideManual=true};
   // 入力のたびに下書きを自動保存
   $('#tab-record').addEventListener('input',saveDraftSoon);
   $('#tab-record').addEventListener('change',saveDraftSoon);
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)saveDraft()});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)saveDraft();else freshenForm()});
 }
 function gpsOnce(opt){return new Promise((res,rej)=>{
   if(!navigator.geolocation)return rej(new Error('この端末は位置情報に対応していません'));
@@ -1270,8 +1328,8 @@ function refreshMoon(){                     // 月齢・潮回り・満干・潮
   }else h+='<br>潮位を出すには「潮の基準港」を選ぶか、現在地・登録ポイントを設定してください';
   $('#tideInfo').innerHTML=h;
   const cv=$('#formTide');cv.style.display=currentTide?'':'none';
-  if(currentTide)drawTideChart('formTide',{date,startTime:$('#fStart').value,endTime:$('#fEnd').value,catches:currentCatches},currentTide);
-  applyTidePhases(currentTide,date,$('#fStart').value,$('#fEnd').value,currentCatches);
+  if(currentTide)drawTideChart('formTide',{date,startTime:$('#fStart').value,endTime:formEnd(),catches:currentCatches},currentTide);
+  applyTidePhases(currentTide,date,$('#fStart').value,formEnd(),currentCatches);
 }
 
 function renderFoldSums(){
@@ -1307,8 +1365,8 @@ function attachCatchGps(c){
   getGPS().then(ll=>{c.lat=+ll.lat.toFixed(6);c.lng=+ll.lng.toFixed(6);saveDraftSoon()}).catch(()=>{});
 }
 function quickAdd(sp){
-  const isToday=$('#fDate').value===todayStr();
-  const c={id:uid(),photos:[],species:sp,sizeCm:0,weightG:null,count:1,hitTime:isToday&&!editingId?nowTime():'',depthM:null,
+  freshenForm();
+  const c={id:uid(),photos:[],species:sp,sizeCm:0,weightG:null,count:1,hitTime:isLive()?nowTime():'',depthM:null,
     lure:$('#cLure').value.trim(),lureColor:$('#cColor').value.trim(),lureWeight:num($('#cLureW').value),released:false};
   currentCatches.push(c);attachCatchGps(c);
   if(navigator.vibrate)navigator.vibrate(40);
@@ -1326,9 +1384,9 @@ function addOrUpdateCatch(){
   if(!raw){toast('魚種を入力してください');$('#cSpecies').focus();return}
   const sp=canonSpecies(raw);
   if(sp!==raw)setTimeout(()=>toast(`「${raw}」は「${sp}」として記録しました（設定で変更可）`,3000),2100);
-  const isToday=$('#fDate').value===todayStr();
+  freshenForm();
   let hit=$('#cHitTime').value;
-  if(!hit&&!editingCatchId&&isToday&&!editingId)hit=nowTime();   // その場記録は現在時刻を自動打刻
+  if(!hit&&!editingCatchId&&isLive())hit=nowTime();   // その場記録は現在時刻を自動打刻
   const data={species:sp,sizeCm:num($('#cSize').value)||0,weightG:num($('#cWeight').value),
     count:Math.max(1,parseInt($('#cCount').value)||1),hitTime:hit||'',depthM:num($('#cDepth').value),
     lure:$('#cLure').value.trim(),lureColor:$('#cColor').value.trim(),lureWeight:num($('#cLureW').value),
@@ -1357,11 +1415,11 @@ function clearCatchForm(keepLure){
 }
 function catchLine(c){
   const parts=[`<b>${esc(c.species)}</b>`];
-  if(c.sizeCm)parts.push(c.sizeCm+'cm');
+  if(c.sizeCm)parts.push(esc(c.sizeCm)+'cm');
   if(c.weightG)parts.push(c.weightG>=1000?(c.weightG/1000).toFixed(2)+'kg':c.weightG+'g');
   parts.push('×'+cnt(c));
   let sub=[];
-  if(c.hitTime)sub.push('⏰'+c.hitTime);
+  if(c.hitTime)sub.push('⏰'+esc(c.hitTime));
   if(c.tp)sub.push('🌊'+phaseLabel(c.tp));
   if(c.depthM!=null)sub.push('タナ'+c.depthM+'m');
   if(c.lure||c.lureColor||c.lureWeight)sub.push('🎣'+esc([c.lure,c.lureColor,c.lureWeight?c.lureWeight+'g':''].filter(Boolean).join(' ')));
@@ -1549,21 +1607,20 @@ async function fetchOpenMeteo(lat,lng,date,hour,isToday){
   const j=await fetchJSON(`${host}?latitude=${lat}&longitude=${lng}&hourly=${vars}&wind_speed_unit=ms&timezone=Asia%2FTokyo&start_date=${date}&end_date=${date}`);
   const i=Math.min(hour,j.hourly.time.length-1),w={};vars.split(',').forEach(k=>w[k]=j.hourly[k][i]);return w;
 }
-async function autoEnv(){
+const HERE_MSG='釣り場の位置がまだ設定されていません。\nいま釣り場にいますか？\n\nOK → 現在地を釣り場の位置として記録\nキャンセル → 位置は記録しない（帰宅後の入力など）';
+let envRun=0;                              // 保存後に遅れて届いた気象を次の記録へ入れないための番号
+async function autoEnv(byButton){
+  const run=++envRun;
   const btn=$('#autoEnv'),st=$('#envStatus');
-  // 位置の決め方: 記録の位置 → 現在地 → 前回の位置 → 基準港
-  let ll=currentLatLng,gpsMsg='';
+  // 位置の決め方: 記録の位置 → （釣り場にいると答えた時だけ）現在地 → 基準港
+  let ll=currentLatLng,gpsMsg='';const msgs0=[];
   btn.disabled=true;btn.textContent='取得中…';st.textContent='';
-  if(!ll){
-    try{ll=await getGPS();setLatLng(ll)}
-    catch(e){
-      gpsMsg=gpsErrText(e);
-      if(lastLoc())ll=lastLoc();
-      else if(currentTide){const p=portByCode(currentTide.port.code);ll={lat:p[2],lng:p[3]}}
-    }
+  if(!ll&&byButton&&isLive()&&confirm(HERE_MSG)){
+    try{ll=await getGPS();if(run!==envRun)return;setLatLng(ll)}catch(e){gpsMsg=gpsErrText(e)}
   }
+  if(!ll&&currentTide?.port){const p=portByCode(currentTide.port.code);ll={lat:p[2],lng:p[3]};msgs0.push('（釣り場の位置が未設定のため、基準港「'+p[1]+'」付近の気象です）')}
   const done=()=>{btn.disabled=false;btn.textContent='🌐 この日時・場所の気象を自動取得'};
-  if(!ll){done();st.innerHTML='⚠️ '+esc(gpsMsg)+'<br>→ 上の「潮の基準港」を選んでからもう一度押すと、その港の気象を取得します';toast('場所が決まっていません',3000);return}
+  if(!ll){done();st.innerHTML='⚠️ '+esc(gpsMsg||'釣り場の位置が決まっていません')+'<br>→ 上の「潮の基準港」を選んでからもう一度押すと、その港の気象を取得します';toast('場所が決まっていません',3000);return}
   const lat=ll.lat.toFixed(4),lng=ll.lng.toFixed(4),date=$('#fDate').value||todayStr();
   const isToday=date===todayStr();
   const hour=isToday?new Date().getHours():parseInt(($('#fStart').value||'12:00').slice(0,2));
@@ -1573,7 +1630,8 @@ async function autoEnv(){
     fetchOpenMeteo(lat,lng,date,hour,isToday),
     ($('#fWater').value===''||$('#fWave').value==='')?fetchJSON(`https://marine-api.open-meteo.com/v1/marine?latitude=${lat}&longitude=${lng}&hourly=sea_surface_temperature,wave_height&timezone=Asia%2FTokyo&start_date=${date}&end_date=${date}`):Promise.resolve(null)
   ]);
-  const A=ja.status==='fulfilled'?ja.value:null, O=om.status==='fulfilled'?om.value:null, msgs=[];
+  if(run!==envRun)return;
+  const A=ja.status==='fulfilled'?ja.value:null, O=om.status==='fulfilled'?om.value:null, msgs=[...msgs0];
   const set=(id,v,d)=>{if(v!=null)$(id).value=(+v).toFixed(d)};
   const stn=k=>A.src[k]?`${A.src[k].name}(約${Math.round(A.src[k].km)}km)`:'';
   if(A){
@@ -1594,7 +1652,7 @@ async function autoEnv(){
   if(A&&A.precipitation1h>0){wx=(A.temp!=null&&A.temp<1)?'🌨️ 雪':'🌧️ 雨';wxSrc='実測の降水'}
   else if(A&&day&&A.sun1h!=null){wx=A.sun1h>=0.4?'☀️ 晴れ':'☁️ 曇り';wxSrc='実測の日照'}
   else if(O&&weatherCodeToText(O.weather_code)){wx=weatherCodeToText(O.weather_code);wxSrc='気象モデル'}
-  else if(A&&isToday){try{wx=await fetchJmaForecastWord((A.src.wind||A.src.temp).id);wxSrc='気象庁の今日の予報'}catch(e){}}
+  else if(A&&isToday){try{wx=await fetchJmaForecastWord((A.src.wind||A.src.temp).id);wxSrc='気象庁の今日の予報'}catch(e){}if(run!==envRun)return}
   if(wx){$('#fWeather').value=wx;msgs.push(`✅ 天気: ${wx.slice(-2)}（${wxSrc}から。違えば直してください）`)}
   else if(A||O)msgs.push('天気: 夜間などで判定できません → 選んでください');
   if(!A&&!O){
@@ -1632,30 +1690,31 @@ function collectForm(){const f={};FORM_IDS.forEach(id=>f[id]=$('#'+id).value);re
 async function saveDraft(){
   if(!db)return;
   try{await idbPut('meta',{key:'draft',form:collectForm(),catches:currentCatches,photos:currentPhotos,
-    latlng:currentLatLng,editingId,tideManual,savedAt:Date.now()})}catch(e){console.warn('draft',e)}
+    latlng:currentLatLng,editingId,tideManual,dateAuto,savedAt:Date.now()})}catch(e){console.warn('draft',e)}
 }
 async function clearDraft(){clearTimeout(draftTimer);try{await idbDel('meta','draft')}catch(e){}}
 async function restoreDraft(){
   resetForm();
   const d=await idbGet('meta','draft').catch(()=>null);
   if(!d)return;
-  const has=(d.catches?.length||d.photos?.length||d.form?.fMemo||d.form?.fPointName||d.editingId);
+  const auto=['fDate','fStart','fTide','fShare','fPort'];   // 自動で入る欄は「入力あり」と数えない
+  const has=d.catches?.length||d.photos?.length||d.editingId||FORM_IDS.some(id=>!auto.includes(id)&&d.form?.[id]&&d.form[id]!=='0');
   if(!has)return;
   if(d.editingId&&!sessions.some(s=>s.id===d.editingId))d.editingId=null;
-  applyFormState(d);
+  applyFormState(d);freshenForm();
   toast(d.editingId?'編集中の内容を復元しました':'記録中の釣行を復元しました',2600);
 }
 function applyFormState(d){
   FORM_IDS.forEach(id=>{if(d.form&&d.form[id]!=null)$('#'+id).value=d.form[id]});
   currentCatches=d.catches||[];currentPhotos=d.photos||[];
-  editingId=d.editingId||null;tideManual=!!d.tideManual;
+  editingId=d.editingId||null;tideManual=!!d.tideManual;dateAuto=!editingId&&(d.dateAuto??$('#fDate').value===todayStr());
   setLatLng(d.latlng||null);
 }
 function resetFolds(){$$('.card.fold').forEach(c=>c.classList.add('shut'))}
 function resetForm(){
   FORM_IDS.forEach(id=>$('#'+id).value='');
   $('#fPhotos').value='';clearCatchForm(false);
-  currentPhotos=[];currentCatches=[];editingId=null;editingCatchId=null;tideManual=false;currentTide=null;
+  currentPhotos=[];currentCatches=[];editingId=null;editingCatchId=null;tideManual=false;dateAuto=true;currentTide=null;
   $('#fDate').value=todayStr();$('#fStart').value=nowTime();$('#envStatus').textContent='';
   $('#fShare').value=shareDefault();
   setLatLng(null);resetFolds();
@@ -1685,13 +1744,22 @@ async function saveSession(){
     toast('ポイント名・釣果・メモのどれかを入力してください',2600);return;
   }
   if(!currentCatches.length&&!confirm('釣果なし（ボウズ）の釣行として保存しますか？'))return;
+  if(!editingId&&!currentLatLng){             // 位置が未設定なら、登録ポイント → 釣れた位置 の順で補う
+    const p=points.find(x=>x.name===spName),c=currentCatches.find(x=>x.lat!=null);
+    if(p)setLatLng({lat:p.lat,lng:p.lng});else if(c)setLatLng({lat:c.lat,lng:c.lng});
+  }
   if(!editingId&&!$('#fWeather').value&&$('#fWindMs').value===''&&$('#fTemp').value===''&&navigator.onLine!==false){
-    const btn=$('#saveSession');btn.disabled=true;btn.textContent='天気を取得してから保存します…';
+    const btn=$('#saveSession');btn.disabled=true;
+    if(!currentLatLng&&isLive()&&confirm(HERE_MSG)){
+      btn.textContent='現在地を取得中…';try{setLatLng(await getGPS())}catch(e){toast(gpsErrText(e),3000)}
+    }
+    btn.textContent='天気を取得してから保存します…';
     try{await Promise.race([autoEnv(),new Promise(r=>setTimeout(r,9000))])}catch(e){}
-    btn.disabled=false;
+    envRun++;$('#autoEnv').disabled=false;$('#autoEnv').textContent='🌐 この日時・場所の気象を自動取得';
+    btn.disabled=false;renderBanner();
   }
   let endTime=$('#fEnd').value;
-  if(!endTime&&!editingId&&date===todayStr())endTime=nowTime();
+  if(!endTime&&isLive())endTime=nowTime();
   let pointId=$('#fPointSel').value||null;
   if(spName&&!pointId){
     const ex=points.find(p=>p.name===spName);
@@ -1707,6 +1775,9 @@ async function saveSession(){
   applyTidePhases(currentTide,date,startTime,endTime,catches);
   const mi=moonInfo(date);
   const old=editingId?sessions.find(s=>s.id===editingId):null;
+  // 押していなければ 0 回として残す。カウンターが無かった頃の記録を編集した時だけは「未記録」のままにする
+  const noCnt=old&&!('bites' in old)&&!$('#fBites').value&&!$('#fLost').value;
+  const counts=noCnt?{}:{bites:+$('#fBites').value||0,lost:+$('#fLost').value||0};
   const session={
     id:old?.id||uid(),schemaVersion:SCHEMA,date,startTime,endTime,
     method:$('#fMethod').value.trim(),pointId,pointName:spName,boat:$('#fBoat').value.trim(),
@@ -1718,7 +1789,7 @@ async function saveSession(){
     sun:currentLatLng?sunTimes(date,currentLatLng.lat,currentLatLng.lng):null,
     memo:$('#fMemo').value,photos:[...currentPhotos],catches,
     share:$('#fShare').value||shareDefault(),
-    target:canonSpecies($('#fTarget').value),bites:num($('#fBites').value),lost:num($('#fLost').value),
+    target:canonSpecies($('#fTarget').value),...counts,
     createdAt:old?.createdAt||Date.now(),updatedAt:Date.now()
   };
   try{
@@ -1797,7 +1868,7 @@ function renderSessions(){
   const wd=['日','月','火','水','木','金','土'];
   el.innerHTML=list.slice(0,300).map(s=>{
     const total=sessionTotal(s);
-    const sp=s.catches.map(c=>`${esc(c.species)}${c.sizeCm?' '+c.sizeCm+'cm':''}${cnt(c)>1?'×'+cnt(c):''}`).join('、');
+    const sp=s.catches.map(c=>`${esc(c.species)}${c.sizeCm?' '+esc(c.sizeCm)+'cm':''}${cnt(c)>1?'×'+cnt(c):''}`).join('、');
     const day=wd[new Date(s.date+'T12:00:00').getDay()];
     const meta=[s.method,s.tide.type,s.weather.condition,s.weather.waterTempC!=null?'水温'+s.weather.waterTempC+'℃':''].filter(Boolean).map(esc).join(' / ');
     const lock=!all&&isCloudReady()?(s.share==='off'||!s.share?' <span class="mini">🔒非公開</span>':s.share==='place'?' <span class="mini">👥場所も公開</span>':' <span class="mini">👥釣果のみ公開</span>'):'';
@@ -2145,9 +2216,10 @@ function renderStats(){
   // 狙い物・アタリ・バラシ
   const tg=ss.filter(s=>s.target&&(!fsp||s.target===fsp));
   $('#stTarget').textContent=tg.length?Math.round(tg.filter(s=>s.catches.some(c=>c.species===s.target)).length/tg.length*100)+'%':'-';
-  const bs=ss.filter(s=>s.bites!=null&&s.bites!=='');
+  const cs=ss.filter(s=>'bites' in s||'lost' in s);   // カウンターのある版で保存した釣行（空欄は0回）
+  const bs=cs.some(s=>+s.bites)?cs:[];
   $('#stBites').textContent=bs.length?(bs.reduce((a,s)=>a+(+s.bites||0),0)/bs.length).toFixed(1):'-';
-  const ls=ss.filter(s=>s.lost!=null&&s.lost!=='');
+  const ls=cs.some(s=>+s.lost)?cs:[];
   const lostN=ls.reduce((a,s)=>a+(+s.lost||0),0),landN=ls.reduce((a,s)=>a+sessionTotal(s),0);
   $('#stLost').textContent=ls.length&&(lostN+landN)?Math.round(lostN/(lostN+landN)*100)+'%':'-';
 
@@ -2361,10 +2433,13 @@ function bindSettings(){
   $('#importBtn').onclick=()=>$('#importFile').click();
   $('#importFile').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(f)await importJSON(f)};
   $('#clearAll').onclick=async()=>{
-    if(!confirm(`全データ（${sessions.length}釣行・ポイント・プリセット）を削除しますか？`))return;
+    if(!confirm(`全データ（${sessions.length}釣行・ポイント・プリセット）を削除しますか？\n共有中の記録は、仲間の画面からも消えます。`))return;
     if(prompt('本当に削除する場合は「削除」と入力してください')!=='削除'){toast('中止しました');return}
+    const dl=deletedIds();sessions.forEach(s=>dl.add(s.id));cloudMine.forEach((v,id)=>dl.add(id));setDeletedIds(dl);   // 同期で戻らないように先に記録
     for(const st of ['sessions','points','presets','fish','meta','remote'])await idbClear(st);
-    await loadAll();resetForm();renderAll();toast('削除しました');
+    await loadAll();resetForm();renderAll();
+    if(isCloudReady())await cloudSyncNow().catch(()=>{});
+    toast('削除しました');
   };
 }
 async function renderSettings(){
@@ -2434,9 +2509,11 @@ async function importJSON(file){
   const newer=valid.filter(s=>{const cur=sessions.find(x=>x.id===s.id);return !cur||(s.updatedAt||0)>=(cur.updatedAt||0)});
   if(!confirm(`バックアップ内の釣行 ${valid.length}件のうち、${newer.length}件を取り込みます（同じ記録は新しい方を残します。今あるデータは消えません）。よろしいですか？`))return;
   try{
-    for(const s of newer)await idbPut('sessions',s);
-    for(const p of (data.points||[]))if(p&&p.id&&typeof p.lat==='number')await idbPut('points',p);
-    for(const p of (data.presets||[]))if(p&&p.id)await idbPut('presets',p);
+    const dl=deletedIds();
+    for(const s of newer){const c=cleanRecord(s);await idbPut('sessions',c);dl.delete(c.id)}
+    setDeletedIds(dl);
+    for(const p of (data.points||[]))if(p&&p.id&&typeof p.lat==='number'&&typeof p.lng==='number')await idbPut('points',{...p,id:safeId(p.id)||uid()});
+    for(const p of (data.presets||[]))if(p&&p.id)await idbPut('presets',{...p,id:safeId(p.id)||uid()});
     for(const f of (data.fish||[]))if(f&&f.name)await idbPut('fish',{name:String(f.name)});
   }catch(e){alert('取り込み中にエラーが発生しました: '+e)}
   await loadAll();renderAll();toast(`${newer.length}件を取り込みました`,3000);
